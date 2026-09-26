@@ -312,7 +312,7 @@ struct AccountPopoverView: View {
         let isSigningIn = store.loginProfileID == profile.id
         let isSwitching = store.switchingProfileID == profile.id
         let isSigningOut = store.signingOutProfileID == profile.id
-        let needsSignIn = !store.hasCredential(for: profile.id)
+        let needsSignIn = !store.hasCredential(for: profile.id) || state?.availability?.requiresSignIn == true
         let windows = state?.snapshot?.displayWindows ?? []
 
         return VStack(alignment: .leading, spacing: 7) {
@@ -364,7 +364,7 @@ struct AccountPopoverView: View {
                     if let plan = CodexPlan.displayName(state?.planType ?? profile.planType) {
                         badge(plan, color: .secondary)
                     }
-                    if isDesktopActive {
+                    if isDesktopActive && !needsSignIn {
                         badge(L10n.tr("ACTIVE"), color: .mint)
                     }
 
@@ -380,7 +380,7 @@ struct AccountPopoverView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
-            } else if isSigningIn || isSwitching || needsSignIn || state?.account == nil {
+            } else if isSigningIn || isSwitching || needsSignIn || state?.account == nil || state?.availability != nil {
                 accountActionState(
                     profile: profile,
                     isSigningIn: isSigningIn,
@@ -503,7 +503,7 @@ struct AccountPopoverView: View {
     ) -> String {
         if isSwitching { return L10n.tr("Restarting Codex…") }
         if isSigningIn { return L10n.tr("Complete sign-in in your browser") }
-        if needsSignIn { return L10n.tr("Sign in once to enable this account") }
+        if needsSignIn { return error ?? L10n.tr("Signed out") }
         return error ?? L10n.tr("Loading limits…")
     }
 
@@ -640,6 +640,10 @@ struct AccountPopoverView: View {
     }
 
     private func select(_ profile: AccountProfile) {
+        if store.profileState(for: profile.id)?.availability?.requiresSignIn == true || !store.hasCredential(for: profile.id) {
+            store.signIn(to: profile.id)
+            return
+        }
         if store.isActiveInCodex(profile.id), store.isCodexRunning {
             onSelect()
             return

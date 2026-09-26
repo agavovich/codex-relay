@@ -1,6 +1,7 @@
 import Foundation
 
 enum CodexClientError: LocalizedError {
+    case signedOut
     case executableNotFound
     case profileHomeMissing(String)
     case launchFailed(String)
@@ -14,6 +15,8 @@ enum CodexClientError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .signedOut:
+            return L10n.tr("Signed out")
         case .executableNotFound:
             return L10n.tr("Codex executable not found. Install or launch ChatGPT/Codex.")
         case .profileHomeMissing(let path):
@@ -39,7 +42,7 @@ enum CodexClientError: LocalizedError {
 }
 
 final class CodexAppServerClient {
-    private static let fallbackVersion = "0.7.2"
+    private static let fallbackVersion = "0.7.3"
     private let fileManager = FileManager.default
 
     private var clientVersion: String {
@@ -115,6 +118,10 @@ final class CodexAppServerClient {
                             if let error = response.error {
                                 finishLocked(.failure(CodexClientError.server(error.message)))
                             } else if let result = response.result {
+                                if result.account == nil && result.requiresOpenaiAuth {
+                                    finishLocked(.failure(CodexClientError.signedOut))
+                                    continue
+                                }
                                 accountResult = result
                                 finishIfCompleteLocked()
                             } else {
@@ -449,25 +456,11 @@ final class CodexAppServerClient {
     }
 
     private func locateCodexExecutable() throws -> URL {
-        var candidates: [String] = []
-
-        if let configured = ProcessInfo.processInfo.environment["CODEX_BINARY_PATH"],
-           !configured.isEmpty {
-            candidates.append(configured)
-        }
-
-        candidates.append(contentsOf: [
-            "/Applications/ChatGPT.app/Contents/Resources/codex",
-            "/Applications/Codex.app/Contents/Resources/codex",
-            "/opt/homebrew/bin/codex",
-            "/usr/local/bin/codex"
-        ])
-
-        for path in candidates where fileManager.isExecutableFile(atPath: path) {
-            return URL(fileURLWithPath: path)
-        }
-
-        throw CodexClientError.executableNotFound
+        try CodexExecutableLocator.locate(
+            environment: ProcessInfo.processInfo.environment,
+            userHome: fileManager.homeDirectoryForCurrentUser.path,
+            isExecutable: fileManager.isExecutableFile(atPath:)
+        )
     }
 
     private func cleanup(process: Process, input: Pipe, output: Pipe, error: Pipe) {

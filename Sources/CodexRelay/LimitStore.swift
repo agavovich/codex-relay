@@ -10,6 +10,19 @@ struct ProfileLimitState: Equatable {
     var planType: String?
     var errorMessage: String?
     var lastUpdated: Date?
+    var availability: AccountAvailability?
+
+    mutating func recordFailure(_ error: Error) {
+        let status = AccountAvailability.classify(error)
+        availability = status
+        errorMessage = status.message
+        // Never present a previous successful read as current after a failed refresh.
+        snapshot = nil
+        resetCreditCount = 0
+        subscriptionPeriod = nil
+        lastUpdated = nil
+        if status.requiresSignIn { account = nil }
+    }
 
     func compactSummary(now: Date) -> String? {
         guard let snapshot else { return nil }
@@ -379,7 +392,7 @@ final class LimitStore: ObservableObject {
                     try await desktopController.signOut(profile: profile)
                 }
                 try profileStore.signOut(profileID)
-                profileStates[profileID] = ProfileLimitState(errorMessage: L10n.tr("Signed out"))
+                profileStates[profileID] = ProfileLimitState(errorMessage: L10n.tr("Signed out"), availability: .signedOut)
                 if reauthenticatedProfileID == profileID {
                     reauthenticatedProfileID = nil
                 }
@@ -435,9 +448,10 @@ final class LimitStore: ObservableObject {
                 loginErrorMessage = nil
             } catch {
                 var state = profileStates[profile.id] ?? ProfileLimitState()
-                state.errorMessage = error.localizedDescription
+                state.recordFailure(error)
                 profileStates[profile.id] = state
-                loginErrorMessage = error.localizedDescription
+                loginErrorMessage = state.errorMessage
+                if profileStore.selectedProfileID == profile.id { publishActiveState() }
                 if removeProfileOnFailure,
                    !profileStore.hasCredential(for: profile.id),
                    profileStore.profiles.contains(where: { $0.id == profile.id }) {
@@ -456,6 +470,9 @@ final class LimitStore: ObservableObject {
         let client = self.client
 
         do {
+            guard profileStore.hasCredential(for: profile.id) else {
+                throw CodexClientError.signedOut
+            }
             let result = try await Task.detached(priority: .utility) {
                 try client.fetchAccountUsage(for: profile)
             }.value
@@ -466,7 +483,7 @@ final class LimitStore: ObservableObject {
             applyUsageResult(result, to: profile)
         } catch {
             var state = profileStates[profile.id] ?? ProfileLimitState()
-            state.errorMessage = error.localizedDescription
+            state.recordFailure(error)
             profileStates[profile.id] = state
 
             if profileStore.selectedProfileID == profile.id {

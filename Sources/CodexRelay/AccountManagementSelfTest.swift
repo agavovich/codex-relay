@@ -228,7 +228,29 @@ enum AccountManagementSelfTest {
         expect(CodexPlan.displayName(nil) == nil, "missing plan must remain unknown")
         expect(CodexPlan.displayName("future") == "FUTURE", "unknown plan must not invent a multiplier")
         expect(CodexPlan.displayName("plus") == "PLUS", "plus plan label is wrong")
+        expect(AccountAvailability.classify(CodexClientError.signedOut) == .signedOut, "logout not detected")
+        expect(AccountAvailability.classify(CodexClientError.server("refresh_token_reused")) == .sessionExpired, "revoked session not detected")
+        expect(AccountAvailability.classify(CodexClientError.server("Not logged in")) == .signedOut, "server logout not detected")
+        expect(AccountAvailability.classify(CodexClientError.timedOut) == .unavailable, "timeout must not sign out")
+        expect(AccountAvailability.classify(CodexClientError.server("429 rate limit exceeded")) == .unavailable, "rate limit must not sign out")
+        expect(AccountAvailability.classify(CodexClientError.server("403 forbidden")) == .unavailable, "403 alone does not establish expired authorization")
+        var failedState = ProfileLimitState(resetCreditCount: 2, lastUpdated: Date())
+        failedState.recordFailure(CodexClientError.server("refresh_token_expired"))
+        expect(failedState.snapshot == nil && failedState.resetCreditCount == 0 && failedState.lastUpdated == nil, "failed refresh retained current-looking data")
+        expect(failedState.availability?.requiresSignIn == true, "expired account needs sign-in")
+        expect(ProfileLimitState().availability == nil, "fresh success must clear failure status")
 
+        expect(!AccountAvailability.codexNotFound.requiresSignIn, "missing executable must not require login")
+        expect(AccountAvailability.classify(CodexClientError.executableNotFound) == .codexNotFound, "missing executable status lost")
+        let executablePaths = CodexExecutableLocator.candidates(environment: [:], userHome: "/test")
+        for path in executablePaths {
+            let resolved = try? CodexExecutableLocator.locate(environment: [:], userHome: "/test", isExecutable: { $0 == path })
+            expect(resolved?.path == path, "executable fallback failed: \(path)")
+        }
+        let custom = try? CodexExecutableLocator.locate(environment: ["CODEX_BINARY_PATH": "/custom/codex"], userHome: "/test", isExecutable: { _ in true })
+        expect(custom?.path == "/custom/codex", "explicit executable override lost priority")
+        let missing = try? CodexExecutableLocator.locate(environment: [:], userHome: "/test", isExecutable: { _ in false })
+        expect(missing == nil, "missing executable resolved unexpectedly")
         return failures
     }
 
