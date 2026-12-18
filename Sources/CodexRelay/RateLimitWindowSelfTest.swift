@@ -33,6 +33,23 @@ enum RateLimitWindowSelfTest {
             "weekly-only account summary is wrong"
         )
 
+        var stale = ProfileLimitState(snapshot: weeklyOnly, lastUpdated: summaryNow)
+        stale.recordFailure(CodexClientError.timedOut, now: summaryNow.addingTimeInterval(20))
+        expect(stale.snapshot == weeklyOnly && stale.staleLabel != nil, "brief failure erased the last reading")
+        expect(stale.currentSnapshot == nil, "stale limits eligible for recommendation")
+        stale.recordFailure(CodexClientError.server("503"), now: summaryNow.addingTimeInterval(590))
+        expect(stale.expireStaleData(now: summaryNow.addingTimeInterval(600)), "repeated failures extended cache life")
+        expect(stale.snapshot == nil, "old reading remained on screen")
+        var due = ProfileLimitState(snapshot: weeklyOnly, lastUpdated: summaryNow.addingTimeInterval(3590))
+        due.recordFailure(CodexClientError.timedOut, now: summaryNow.addingTimeInterval(3600))
+        expect(due.snapshot == nil, "kept stale numbers across a reset")
+        var signedOut = ProfileLimitState(snapshot: weeklyOnly, lastUpdated: summaryNow)
+        signedOut.recordFailure(CodexClientError.signedOut, now: summaryNow)
+        expect(signedOut.snapshot == nil, "signed-out account kept cached limits")
+        expect(ProfileLimitState.shouldRetry(CodexClientError.timedOut), "timeout not retried")
+        expect(!ProfileLimitState.shouldRetry(CodexClientError.server("429 timeout")), "throttled request retried")
+        expect(!ProfileLimitState.shouldRetry(CodexClientError.server("token expired")), "expired session retried")
+
         let reversed = makeSnapshot(
             primary: makeWindow(minutes: 10_080),
             secondary: makeWindow(minutes: 300)

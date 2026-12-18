@@ -380,7 +380,7 @@ struct AccountPopoverView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
-            } else if isSigningIn || isSwitching || needsSignIn || state?.account == nil || state?.availability != nil {
+            } else if isSigningIn || isSwitching || needsSignIn || state?.account == nil || (state?.availability != nil && state?.snapshot == nil) {
                 accountActionState(
                     profile: profile,
                     isSigningIn: isSigningIn,
@@ -395,10 +395,14 @@ struct AccountPopoverView: View {
                     }
                 }
 
-                accountAvailability(
-                    state?.snapshot,
-                    resetCreditCount: state?.resetCreditCount ?? 0
-                )
+                if let label = state?.staleLabel {
+                    Text(label).font(.system(size: 9.5)).foregroundStyle(.orange)
+                } else {
+                    accountAvailability(
+                        state?.snapshot,
+                        resetCreditCount: state?.resetCreditCount ?? 0
+                    )
+                }
             } else {
                 Text(state?.errorMessage ?? L10n.tr("No limits reported"))
                     .font(.system(size: 9.5))

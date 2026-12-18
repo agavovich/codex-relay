@@ -12,16 +12,59 @@ struct ProfileLimitState: Equatable {
     var lastUpdated: Date?
     var availability: AccountAvailability?
 
-    mutating func recordFailure(_ error: Error) {
+    var staleLabel: String? {
+        guard availability == .unavailable, snapshot != nil, let lastUpdated else { return nil }
+        let time = lastUpdated.formatted(Date.FormatStyle(date: .omitted, time: .shortened).locale(L10n.locale))
+        return L10n.tr("Temporarily unavailable") + " · ◷ " + time
+    }
+
+    var currentSnapshot: RateLimitSnapshot? { availability == nil ? snapshot : nil }
+
+    mutating func recordFailure(_ error: Error, now: Date = Date()) {
         let status = AccountAvailability.classify(error)
         availability = status
         errorMessage = status.message
-        // Never present a previous successful read as current after a failed refresh.
+        if status == .unavailable, snapshot != nil, lastUpdated != nil {
+            expireStaleData(now: now)
+            return
+        }
+        clearUsage()
+        if status.requiresSignIn { account = nil }
+    }
+
+    @discardableResult
+    mutating func expireStaleData(now: Date) -> Bool {
+        guard availability == .unavailable, let snapshot, let lastUpdated else { return false }
+        let age = now.timeIntervalSince(lastUpdated)
+        let reset = snapshot.displayWindows.compactMap(\.resetsAt).min()
+        guard age < 0 || age >= 600 || (reset.map { $0 <= now.timeIntervalSince1970 } ?? false) else {
+            return false
+        }
+        clearUsage()
+        return true
+    }
+
+    private mutating func clearUsage() {
         snapshot = nil
         resetCreditCount = 0
         subscriptionPeriod = nil
         lastUpdated = nil
-        if status.requiresSignIn { account = nil }
+    }
+
+    static func shouldRetry(_ error: Error) -> Bool {
+        guard AccountAvailability.classify(error) == .unavailable,
+              let error = error as? CodexClientError else { return false }
+        switch error {
+        case .timedOut: return true
+        case .exited(let message), .server(let message):
+            let text = message.lowercased()
+            if ["401", "403", "429", "rate limit", "too many requests"].contains(where: text.contains) {
+                return false
+            }
+            return ["timeout", "timed out", "connection", "error sending request", "network", "502", "503", "504"]
+                .contains(where: text.contains)
+        default: return false
+        }
     }
 
     func compactSummary(now: Date) -> String? {
@@ -123,6 +166,7 @@ final class LimitStore: ObservableObject {
     private var recommendationPromptKey: RecommendationPromptKey?
     private var notifiedLowLimitKeys: Set<String> = []
     private var nextRefreshAt = Date.distantPast
+    private var refreshIDs: [UUID: UUID] = [:]
 
     init(
         client: CodexAppServerClient = CodexAppServerClient(),
@@ -161,6 +205,13 @@ final class LimitStore: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.now = Date()
+                for (id, state) in self.profileStates where state.availability == .unavailable {
+                    var updated = state
+                    if updated.expireStaleData(now: self.now) {
+                        self.profileStates[id] = updated
+                        if id == self.activeProfile.id { self.publishActiveState() }
+                    }
+                }
                 self.reevaluateSwitchRecommendation()
                 if self.now >= self.nextRefreshAt, !self.isRefreshing {
                     self.refresh()
@@ -235,7 +286,7 @@ final class LimitStore: ObservableObject {
     }
 
     func refresh() {
-        guard !isRefreshing, signingOutProfileID == nil else { return }
+        guard !isRefreshing, !isSwitchingCodex else { return }
         isRefreshing = true
         nextRefreshAt = Date().addingTimeInterval(settings.refreshInterval)
 
@@ -247,10 +298,15 @@ final class LimitStore: ObservableObject {
         }
 
         Task {
-            for profile in orderedProfiles {
-                await refreshProfile(profile)
+            // Keep at most two local app-servers alive, prioritizing the selected profile.
+            await withTaskGroup(of: Void.self) { group in
+                for (index, profile) in orderedProfiles.enumerated() {
+                    if index >= 2 { await group.next() }
+                    group.addTask { await self.refreshProfile(profile, background: true) }
+                }
             }
             isRefreshing = false
+            nextRefreshAt = max(nextRefreshAt, Date().addingTimeInterval(10))
             reevaluateSwitchRecommendation()
         }
     }
@@ -281,6 +337,7 @@ final class LimitStore: ObservableObject {
             return
         }
 
+        refreshIDs.removeValue(forKey: profile.id)
         switchingProfileID = profile.id
         switchErrorMessage = nil
 
@@ -353,6 +410,7 @@ final class LimitStore: ObservableObject {
     func removeProfile(_ profileID: UUID) {
         do {
             try profileStore.remove(profileID)
+            refreshIDs.removeValue(forKey: profileID)
             profileStates.removeValue(forKey: profileID)
             if reauthenticatedProfileID == profileID {
                 reauthenticatedProfileID = nil
@@ -374,6 +432,7 @@ final class LimitStore: ObservableObject {
             return
         }
 
+        refreshIDs.removeValue(forKey: profileID)
         signingOutProfileID = profileID
         managementErrorMessage = nil
         Task {
@@ -404,6 +463,7 @@ final class LimitStore: ObservableObject {
         for profile: AccountProfile,
         removeProfileOnFailure: Bool
     ) {
+        refreshIDs.removeValue(forKey: profile.id)
         loginProfileID = profile.id
         loginErrorMessage = nil
         profileStates[profile.id] = ProfileLimitState(
@@ -456,22 +516,38 @@ final class LimitStore: ObservableObject {
         }
     }
 
-    private func refreshProfile(_ profile: AccountProfile) async {
+    private func refreshProfile(_ profile: AccountProfile, background: Bool = false) async {
+        guard !background || (loginProfileID != profile.id && !isSwitchingCodex),
+              self.profile(for: profile.id) != nil else { return }
         let client = self.client
+        let requestID = UUID()
+        refreshIDs[profile.id] = requestID
+        defer {
+            if refreshIDs[profile.id] == requestID { refreshIDs.removeValue(forKey: profile.id) }
+        }
 
         do {
             guard profileStore.hasCredential(for: profile.id) else {
                 throw CodexClientError.signedOut
             }
-            let result = try await Task.detached(priority: .utility) {
-                try client.fetchAccountUsage(for: profile)
-            }.value
-
-            guard result.rateLimits.codexLimit != nil else {
-                throw CodexClientError.malformedResponse
+            for attempt in 0...1 {
+                do {
+                    let result = try await Task.detached(priority: .utility) {
+                        try client.fetchAccountUsage(for: profile, timeout: 25)
+                    }.value
+                    guard refreshIDs[profile.id] == requestID, self.profile(for: profile.id) != nil else { return }
+                    guard result.rateLimits.codexLimit != nil else { throw CodexClientError.malformedResponse }
+                    applyUsageResult(result, to: profile)
+                    return
+                } catch {
+                    guard attempt == 0, ProfileLimitState.shouldRetry(error),
+                          refreshIDs[profile.id] == requestID else { throw error }
+                    try await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard refreshIDs[profile.id] == requestID, self.profile(for: profile.id) != nil else { return }
+                }
             }
-            applyUsageResult(result, to: profile)
         } catch {
+            guard refreshIDs[profile.id] == requestID, self.profile(for: profile.id) != nil else { return }
             var state = profileStates[profile.id] ?? ProfileLimitState()
             state.recordFailure(error)
             profileStates[profile.id] = state
@@ -534,7 +610,7 @@ final class LimitStore: ObservableObject {
 
     private func reevaluateSwitchRecommendation() {
         let activeProfileID = profileStore.selectedProfileID
-        guard let activeSnapshot = profileStates[activeProfileID]?.snapshot,
+        guard let activeSnapshot = profileStates[activeProfileID]?.currentSnapshot,
               activeSnapshot.isExhausted else {
             switchRecommendation = nil
             recommendationPromptKey = nil
@@ -545,8 +621,7 @@ final class LimitStore: ObservableObject {
             guard profile.id != activeProfileID,
                   profileStore.hasCredential(for: profile.id),
                   let state = profileStates[profile.id],
-                  state.errorMessage == nil,
-                  let snapshot = state.snapshot,
+                  let snapshot = state.currentSnapshot,
                   !snapshot.displayWindows.isEmpty else {
                 return nil
             }
@@ -662,8 +737,7 @@ final class LimitStore: ObservableObject {
             guard profile.id != activeProfileID,
                   profileStore.hasCredential(for: profile.id),
                   let state = profileStates[profile.id],
-                  state.errorMessage == nil,
-                  let snapshot = state.snapshot,
+                  let snapshot = state.currentSnapshot,
                   !snapshot.displayWindows.isEmpty else {
                 return false
             }

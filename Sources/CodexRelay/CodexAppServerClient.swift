@@ -42,7 +42,7 @@ enum CodexClientError: LocalizedError {
 }
 
 final class CodexAppServerClient {
-    private static let fallbackVersion = "0.7.5"
+    private static let fallbackVersion = "0.7.6"
     private let fileManager = FileManager.default
 
     private var clientVersion: String {

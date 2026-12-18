@@ -570,7 +570,7 @@ struct HUDView: View {
 
                     if store.errorMessage != nil {
                         Circle()
-                            .fill(.red)
+                            .fill(store.snapshot == nil ? Color.red : Color.orange)
                             .frame(width: 4, height: 4)
                     }
 
@@ -657,7 +657,7 @@ private struct EdgeStripIndicator: View {
                 .fill(Color.primary.opacity(0.22))
 
             Capsule()
-                .fill(window == nil ? (hasError ? Color.red : Color.secondary) : tint(for: remaining))
+                .fill(window == nil ? (hasError ? Color.red : Color.secondary) : (hasError ? .orange : tint(for: remaining)))
                 .frame(height: window == nil ? 36 : fillHeight)
         }
             .frame(width: 7, height: maximumHeight)
@@ -723,7 +723,7 @@ private struct EdgeLimitOrb: View {
 
             if hasError {
                 Circle()
-                    .fill(.red)
+                    .fill(window == nil ? Color.red : Color.orange)
                     .frame(width: 5, height: 5)
                     .offset(x: 14, y: -14)
             }
@@ -809,6 +809,9 @@ private struct EdgeLimitDetailsView: View {
 
             Divider()
 
+            if let label = store.profileState(for: store.activeProfile.id)?.staleLabel {
+                Text(label).font(.system(size: 10)).foregroundStyle(.orange)
+            }
             if windows.isEmpty {
                 Text(store.errorMessage ?? L10n.tr("No active limits reported"))
                     .font(.system(size: 10))
@@ -948,7 +951,7 @@ private struct CollapsedLimitView: View {
 
                 if hasError {
                     Circle()
-                        .fill(.red)
+                        .fill(window == nil ? Color.red : Color.orange)
                         .frame(width: max(4, diameter * 0.11))
                         .offset(x: diameter * 0.34, y: -diameter * 0.34)
                 }
