@@ -13,6 +13,7 @@ enum CodexPlan {
         switch normalized {
         case "pro": return "PRO ×20"
         case "prolite": return "PRO ×5"
+        case "promax": return "PRO MAX"
         case "plus": return "PLUS"
         case "free": return "FREE"
         case "team": return "TEAM"
@@ -25,7 +26,7 @@ enum CodexPlan {
 
 struct RateLimitWindow: Codable, Equatable {
     let usedPercent: Double
-    let windowDurationMins: Int
+    let windowDurationMins: Int?
     let resetsAt: TimeInterval?
 
     var remainingPercent: Double {
@@ -33,7 +34,8 @@ struct RateLimitWindow: Codable, Equatable {
     }
 
     var displayTitle: String {
-        RateLimitWindowTitle.title(forMinutes: windowDurationMins)
+        guard let minutes = windowDurationMins, minutes > 0 else { return L10n.tr("Codex limit") }
+        return RateLimitWindowTitle.title(forMinutes: minutes)
     }
 
     var isExhausted: Bool {
@@ -155,8 +157,12 @@ struct CreditBalance: Codable, Equatable {
     let balance: String?
 }
 
-struct RateLimitSnapshot: Codable, Equatable {
-    let limitId: String
+enum OrdinaryUsage: Equatable {
+    case legacy, unknown, allowed, blocked
+}
+
+struct RateLimitSnapshot: Decodable, Equatable {
+    let limitId: String?
     let limitName: String?
     let primary: RateLimitWindow?
     let secondary: RateLimitWindow?
@@ -164,13 +170,19 @@ struct RateLimitSnapshot: Codable, Equatable {
     let spendControlReached: Bool?
     let planType: String?
     let rateLimitReachedType: String?
+    // This permission belongs to the account response, not each metered bucket.
+    var ordinaryUsage: OrdinaryUsage = .legacy
+
+    private enum CodingKeys: String, CodingKey {
+        case limitId, limitName, primary, secondary, credits, spendControlReached, planType, rateLimitReachedType
+    }
 
     var displayWindows: [RateLimitWindow] {
         [primary, secondary]
             .compactMap { $0 }
             .sorted {
                 if $0.windowDurationMins != $1.windowDurationMins {
-                    return $0.windowDurationMins < $1.windowDurationMins
+                    return ($0.windowDurationMins ?? .max) < ($1.windowDurationMins ?? .max)
                 }
                 return ($0.resetsAt ?? .greatestFiniteMagnitude)
                     < ($1.resetsAt ?? .greatestFiniteMagnitude)
@@ -179,13 +191,20 @@ struct RateLimitSnapshot: Codable, Equatable {
 
     var preferredHUDWindow: RateLimitWindow? {
         let windows = displayWindows
-        return windows.first(where: { $0.windowDurationMins == 300 })
-            ?? windows.first(where: { $0.windowDurationMins == 10_080 })
-            ?? windows.first
+        return windows.first(where: { $0.windowDurationMins == 300 }) ?? windows.first
     }
 
     var isExhausted: Bool {
-        rateLimitReachedType != nil || displayWindows.contains(where: \.isExhausted)
+        if ordinaryUsage == .blocked || spendControlReached == true || rateLimitReachedType != nil {
+            return true
+        }
+        return ordinaryUsage != .allowed && displayWindows.contains(where: \.isExhausted)
+    }
+
+    var isReady: Bool {
+        guard !isExhausted else { return false }
+        // Older servers omit the field entirely. An explicit null is inconclusive.
+        return ordinaryUsage == .allowed || (ordinaryUsage == .legacy && !displayWindows.isEmpty)
     }
 
     var usableHeadroom: Double {
@@ -193,7 +212,9 @@ struct RateLimitSnapshot: Codable, Equatable {
     }
 
     func nextAvailableDate(now: Date) -> Date? {
-        guard isExhausted else { return now }
+        guard isExhausted else { return isReady ? now : nil }
+        guard spendControlReached != true,
+              rateLimitReachedType?.hasPrefix("workspace_") != true else { return nil }
 
         let reachedType = rateLimitReachedType?.lowercased()
         if let reachedType {
@@ -207,13 +228,9 @@ struct RateLimitSnapshot: Codable, Equatable {
 
         let exhaustedWindows = displayWindows.filter(\.isExhausted)
         let resetDates = exhaustedWindows.compactMap { $0.resetDate(after: now) }
-        if !resetDates.isEmpty {
-            // Every exhausted window must reset before the account is usable.
-            return resetDates.max()
-        }
-
-        // The server reported a reached limit without identifying its window.
-        return displayWindows.compactMap { $0.resetDate(after: now) }.min()
+        // A partial set of reset times cannot predict when all limits clear.
+        guard resetDates.count == exhaustedWindows.count else { return nil }
+        return resetDates.max()
     }
 }
 
@@ -221,13 +238,30 @@ struct RateLimitResetCredits: Codable, Equatable {
     let availableCount: Int
 }
 
-struct RateLimitsResult: Codable, Equatable {
-    let rateLimits: RateLimitSnapshot?
-    let rateLimitsByLimitId: [String: RateLimitSnapshot]?
+struct RateLimitsResult: Decodable, Equatable {
+    let codexLimit: RateLimitSnapshot?
     let rateLimitResetCredits: RateLimitResetCredits?
 
-    var codexLimit: RateLimitSnapshot? {
-        rateLimitsByLimitId?["codex"] ?? rateLimits
+    private enum CodingKeys: String, CodingKey {
+        case rateLimits, rateLimitsByLimitId, rateLimitResetCredits, ordinaryUsageAllowed
+    }
+
+    private struct Buckets: Decodable {
+        let codex: RateLimitSnapshot?
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        // Other products can have unrelated quota formats. Only decode Codex.
+        let buckets = try values.decodeIfPresent(Buckets.self, forKey: .rateLimitsByLimitId)
+        var snapshot = try buckets?.codex ?? values.decodeIfPresent(RateLimitSnapshot.self, forKey: .rateLimits)
+        if let allowed = try values.decodeIfPresent(Bool.self, forKey: .ordinaryUsageAllowed) {
+            snapshot?.ordinaryUsage = allowed ? .allowed : .blocked
+        } else if values.contains(.ordinaryUsageAllowed) {
+            snapshot?.ordinaryUsage = .unknown
+        }
+        codexLimit = snapshot
+        rateLimitResetCredits = try values.decodeIfPresent(RateLimitResetCredits.self, forKey: .rateLimitResetCredits)
     }
 }
 

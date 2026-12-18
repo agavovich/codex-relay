@@ -170,22 +170,22 @@ enum RateLimitWindowSelfTest {
 
         let readyLow = AccountSwitchRecommendation(
             profileID: UUID(uuidString: "00000000-0000-0000-0000-000000000010")!,
-            availableAt: .distantPast,
+            estimatedReset: nil,
             usableHeadroom: 20
         )
         let readyHigh = AccountSwitchRecommendation(
             profileID: UUID(uuidString: "00000000-0000-0000-0000-000000000020")!,
-            availableAt: .distantPast,
+            estimatedReset: nil,
             usableHeadroom: 80
         )
         let waitingSoon = AccountSwitchRecommendation(
             profileID: UUID(uuidString: "00000000-0000-0000-0000-000000000030")!,
-            availableAt: summaryNow.addingTimeInterval(600),
+            estimatedReset: summaryNow.addingTimeInterval(600),
             usableHeadroom: 0
         )
         let waitingLater = AccountSwitchRecommendation(
             profileID: UUID(uuidString: "00000000-0000-0000-0000-000000000040")!,
-            availableAt: summaryNow.addingTimeInterval(1_200),
+            estimatedReset: summaryNow.addingTimeInterval(1_200),
             usableHeadroom: 0
         )
         expect(
@@ -202,6 +202,39 @@ enum RateLimitWindowSelfTest {
             ) == waitingSoon,
             "earliest future reset was not recommended"
         )
+
+        expect(
+            AccountSwitchAdvisor.best(from: [waitingSoon], now: summaryNow.addingTimeInterval(600)) == nil,
+            "elapsed countdown marked an account ready without a fresh response"
+        )
+
+        do {
+            func decode(_ json: String) throws -> RateLimitSnapshot {
+                let result = try JSONDecoder().decode(RateLimitsResult.self, from: Data(json.utf8))
+                guard let limit = result.codexLimit else { throw CodexClientError.malformedResponse }
+                return limit
+            }
+
+            let legacy = try decode(#"{"rateLimits":{"limitId":null,"primary":{"usedPercent":22}}}"#)
+            expect(legacy.isReady, "older Codex responses lost percentage-based availability")
+            expect(legacy.primary?.displayTitle == "Codex limit", "unknown duration was mislabeled")
+            let unknown = try decode(#"{"ordinaryUsageAllowed":null,"rateLimits":{"primary":{"usedPercent":1}}}"#)
+            expect(!unknown.isReady && !unknown.isExhausted, "unknown usage permission treated as definitive")
+            let blocked = try decode(#"{"ordinaryUsageAllowed":false,"rateLimits":{"primary":{"usedPercent":1,"resetsAt":1800000000}}}"#)
+            expect(blocked.isExhausted && !blocked.isReady, "server usage block ignored")
+            expect(blocked.nextAvailableDate(now: summaryNow) == nil, "invented a reset time for a server block")
+            let allowed = try decode(#"{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":100}}}"#)
+            expect(allowed.isReady, "rounded percentage overrode explicit usage permission")
+            let spend = try decode(#"{"rateLimits":{"spendControlReached":true,"primary":{"usedPercent":100,"resetsAt":1800000000}}}"#)
+            expect(spend.isExhausted && spend.nextAvailableDate(now: summaryNow) == nil, "spending limit ignored")
+            let partial = try decode(#"{"rateLimits":{"primary":{"usedPercent":100},"secondary":{"usedPercent":100,"resetsAt":1800000000}}}"#)
+            expect(partial.nextAvailableDate(now: summaryNow) == nil, "missing reset time treated as known")
+            let short = try decode(#"{"rateLimits":{"primary":{"usedPercent":8,"windowDurationMins":10080},"secondary":{"usedPercent":2,"windowDurationMins":15}}}"#)
+            expect(short.preferredHUDWindow?.windowDurationMins == 15, "shorter nonstandard window hidden")
+            expect(CodexPlan.displayName("promax") == "PRO MAX", "Pro Max plan label is wrong")
+        } catch {
+            failures.append("rate limit protocol decoding failed: \(error)")
+        }
 
         expect(makeWindow(minutes: 1_440).displayTitle == "1 DAY", "one-day title is wrong")
         expect(makeWindow(minutes: 2_880).displayTitle == "2 DAYS", "two-day title is wrong")

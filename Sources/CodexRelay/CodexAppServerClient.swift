@@ -42,7 +42,7 @@ enum CodexClientError: LocalizedError {
 }
 
 final class CodexAppServerClient {
-    private static let fallbackVersion = "0.7.3"
+    private static let fallbackVersion = "0.7.5"
     private let fileManager = FileManager.default
 
     private var clientVersion: String {
@@ -73,22 +73,13 @@ final class CodexAppServerClient {
         var outputBuffer = Data()
         var errorBuffer = Data()
         var accountResult: AccountReadResult?
-        var rateLimitsResult: RateLimitsResult?
+        var expectedID = 0
         var finalResult: Swift.Result<AccountUsageResult, Error>?
 
         func finishLocked(_ result: Swift.Result<AccountUsageResult, Error>) {
             guard finalResult == nil else { return }
             finalResult = result
             completion.signal()
-        }
-
-        func finishIfCompleteLocked() {
-            guard let accountResult, let rateLimitsResult else { return }
-            finishLocked(.success(AccountUsageResult(
-                account: accountResult.account,
-                requiresOpenaiAuth: accountResult.requiresOpenaiAuth,
-                rateLimits: rateLimitsResult
-            )))
         }
 
         outputPipe.fileHandleForReading.readabilityHandler = { handle in
@@ -104,42 +95,48 @@ final class CodexAppServerClient {
 
                     guard !line.isEmpty,
                           let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                          let responseId = object["id"] as? NSNumber else {
+                          object["method"] == nil,
+                          let responseID = object["id"] as? NSNumber,
+                          responseID.intValue == expectedID, finalResult == nil else {
                         continue
                     }
 
                     do {
-                        switch responseId.intValue {
+                        switch expectedID {
+                        case 0:
+                            try Self.acknowledge(object, on: inputPipe,
+                                request: #"{"method":"account/read","id":1,"params":{"refreshToken":false}}"#)
+                            expectedID = 1
                         case 1:
-                            let response = try JSONDecoder().decode(
-                                RPCResponse<AccountReadResult>.self,
-                                from: line
-                            )
+                            let response = try JSONDecoder().decode(RPCResponse<AccountReadResult>.self, from: line)
+                            if let error = response.error { throw CodexClientError.server(error.message) }
+                            guard let result = response.result else { throw CodexClientError.malformedResponse }
+                            guard result.account != nil || !result.requiresOpenaiAuth else {
+                                throw CodexClientError.signedOut
+                            }
+                            accountResult = result
+                            // The HUD uses only the count. Avoid fetching reset-credit details on each poll.
+                            try Self.send(#"{"method":"account/rateLimits/read","id":2,"params":{"excludeResetCreditDetails":true}}"#, on: inputPipe)
+                            expectedID = 2
+                        case 2, 3:
+                            let response = try JSONDecoder().decode(RPCResponse<RateLimitsResult>.self, from: line)
                             if let error = response.error {
-                                finishLocked(.failure(CodexClientError.server(error.message)))
-                            } else if let result = response.result {
-                                if result.account == nil && result.requiresOpenaiAuth {
-                                    finishLocked(.failure(CodexClientError.signedOut))
-                                    continue
+                                // Older servers may reject parameters for this method.
+                                guard expectedID == 2, error.code == -32602 else {
+                                    throw CodexClientError.server(error.message)
                                 }
-                                accountResult = result
-                                finishIfCompleteLocked()
-                            } else {
-                                finishLocked(.failure(CodexClientError.malformedResponse))
+                                try Self.send(#"{"method":"account/rateLimits/read","id":3}"#, on: inputPipe)
+                                expectedID = 3
+                                continue
                             }
-                        case 2:
-                            let response = try JSONDecoder().decode(
-                                RPCResponse<RateLimitsResult>.self,
-                                from: line
-                            )
-                            if let error = response.error {
-                                finishLocked(.failure(CodexClientError.server(error.message)))
-                            } else if let result = response.result {
-                                rateLimitsResult = result
-                                finishIfCompleteLocked()
-                            } else {
-                                finishLocked(.failure(CodexClientError.malformedResponse))
+                            guard let accountResult, let limits = response.result else {
+                                throw CodexClientError.malformedResponse
                             }
+                            finishLocked(.success(AccountUsageResult(
+                                account: accountResult.account,
+                                requiresOpenaiAuth: accountResult.requiresOpenaiAuth,
+                                rateLimits: limits
+                            )))
                         default:
                             continue
                         }
@@ -154,7 +151,7 @@ final class CodexAppServerClient {
             let incoming = handle.availableData
             guard !incoming.isEmpty else { return }
             stateQueue.async {
-                errorBuffer.append(incoming)
+                errorBuffer.append(incoming.prefix(max(0, 16_384 - errorBuffer.count)))
             }
         }
 
@@ -175,32 +172,8 @@ final class CodexAppServerClient {
             throw CodexClientError.launchFailed(error.localizedDescription)
         }
 
-        let initializeMessage = [
-            "method": "initialize",
-            "id": 0,
-            "params": [
-                "clientInfo": [
-                    "name": "codex_relay",
-                    "title": "Codex Relay",
-                    "version": clientVersion
-                ]
-            ]
-        ] as [String: Any]
-        let initializeData = try JSONSerialization.data(withJSONObject: initializeMessage)
-        guard let initializeLine = String(data: initializeData, encoding: .utf8) else {
-            cleanup(process: process, input: inputPipe, output: outputPipe, error: errorPipe)
-            throw CodexClientError.malformedResponse
-        }
-
-        let messages = [
-            initializeLine,
-            #"{"method":"initialized","params":{}}"#,
-            #"{"method":"account/read","id":1,"params":{"refreshToken":false}}"#,
-            #"{"method":"account/rateLimits/read","id":2}"#
-        ].joined(separator: "\n") + "\n"
-
         do {
-            try inputPipe.fileHandleForWriting.write(contentsOf: Data(messages.utf8))
+            try initialize(on: inputPipe)
         } catch {
             cleanup(process: process, input: inputPipe, output: outputPipe, error: errorPipe)
             throw CodexClientError.launchFailed(error.localizedDescription)
@@ -257,6 +230,7 @@ final class CodexAppServerClient {
         var startupError: Error?
         var finalResult: Swift.Result<Void, Error>?
         var authWasSignaled = false
+        var initialized = false
 
         func signalAuthLocked() {
             guard !authWasSignaled else { return }
@@ -294,8 +268,21 @@ final class CodexAppServerClient {
                         continue
                     }
 
-                    if let responseID = object["id"] as? NSNumber,
-                       responseID.intValue == 1 {
+                    guard finalResult == nil else { return }
+                    let responseID = (object["id"] as? NSNumber)?.intValue
+                    if !initialized {
+                        guard responseID == 0, object["method"] == nil else { continue }
+                        do {
+                            try Self.acknowledge(object, on: inputPipe,
+                                request: #"{"method":"account/login/start","id":1,"params":{"type":"chatgpt","useHostedLoginSuccessPage":true,"appBrand":"codex"}}"#)
+                            initialized = true
+                        } catch {
+                            failLocked(error)
+                        }
+                        continue
+                    }
+
+                    if responseID == 1, object["method"] == nil {
                         if let error = object["error"] as? [String: Any] {
                             let message = error["message"] as? String ?? L10n.tr("Unknown server error")
                             failLocked(CodexClientError.server(message))
@@ -315,15 +302,13 @@ final class CodexAppServerClient {
                         continue
                     }
 
-                    guard object["method"] as? String == "account/login/completed",
+                    guard authURL != nil, object["method"] as? String == "account/login/completed",
                           let params = object["params"] as? [String: Any] else {
                         continue
                     }
 
                     let completedLoginID = params["loginId"] as? String
-                    if let expectedLoginID,
-                       let completedLoginID,
-                       completedLoginID != expectedLoginID {
+                    if let expectedLoginID, let completedLoginID, completedLoginID != expectedLoginID {
                         continue
                     }
 
@@ -341,7 +326,7 @@ final class CodexAppServerClient {
             let incoming = handle.availableData
             guard !incoming.isEmpty else { return }
             stateQueue.async {
-                errorBuffer.append(incoming)
+                errorBuffer.append(incoming.prefix(max(0, 16_384 - errorBuffer.count)))
             }
         }
 
@@ -362,31 +347,8 @@ final class CodexAppServerClient {
             throw CodexClientError.launchFailed(error.localizedDescription)
         }
 
-        let initializeMessage = [
-            "method": "initialize",
-            "id": 0,
-            "params": [
-                "clientInfo": [
-                    "name": "codex_relay",
-                    "title": "Codex Relay",
-                    "version": clientVersion
-                ]
-            ]
-        ] as [String: Any]
-        let initializeData = try JSONSerialization.data(withJSONObject: initializeMessage)
-        guard let initializeLine = String(data: initializeData, encoding: .utf8) else {
-            cleanup(process: process, input: inputPipe, output: outputPipe, error: errorPipe)
-            throw CodexClientError.malformedResponse
-        }
-
-        let messages = [
-            initializeLine,
-            #"{"method":"initialized","params":{}}"#,
-            #"{"method":"account/login/start","id":1,"params":{"type":"chatgpt","useHostedLoginSuccessPage":true,"appBrand":"codex"}}"#
-        ].joined(separator: "\n") + "\n"
-
         do {
-            try inputPipe.fileHandleForWriting.write(contentsOf: Data(messages.utf8))
+            try initialize(on: inputPipe)
         } catch {
             cleanup(process: process, input: inputPipe, output: outputPipe, error: errorPipe)
             throw CodexClientError.launchFailed(error.localizedDescription)
@@ -422,6 +384,34 @@ final class CodexAppServerClient {
         }
         try result.get()
         secureCredentialFile(for: profile)
+    }
+
+    private func initialize(on input: Pipe) throws {
+        let initializeMessage = [
+            "method": "initialize",
+            "id": 0,
+            "params": [
+                "clientInfo": [
+                    "name": "codex_relay",
+                    "title": "Codex Relay",
+                    "version": clientVersion
+                ]
+            ]
+        ] as [String: Any]
+        let initializeData = try JSONSerialization.data(withJSONObject: initializeMessage)
+        try Self.send(String(decoding: initializeData, as: UTF8.self), on: input)
+    }
+
+    private static func acknowledge(_ response: [String: Any], on input: Pipe, request: String) throws {
+        if let error = response["error"] as? [String: Any], let message = error["message"] as? String {
+            throw CodexClientError.server(message)
+        }
+        guard response["result"] is [String: Any] else { throw CodexClientError.malformedResponse }
+        try send(#"{"method":"initialized","params":{}}"# + "\n" + request, on: input)
+    }
+
+    private static func send(_ message: String, on input: Pipe) throws {
+        try input.fileHandleForWriting.write(contentsOf: Data((message + "\n").utf8))
     }
 
     private func environment(for profile: AccountProfile) throws -> [String: String] {

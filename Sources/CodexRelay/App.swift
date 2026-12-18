@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Darwin
 
 @main
@@ -19,7 +20,7 @@ enum CodexRelayMain {
         let delegate = AppDelegate()
         application.delegate = delegate
         application.setActivationPolicy(.accessory)
-        application.run()
+        withExtendedLifetime(delegate) { application.run() }
     }
 
     @MainActor
@@ -51,7 +52,8 @@ enum CodexRelayMain {
             let planType = limit.planType ?? result.account?.planType ?? "unknown"
             let windows = limit.displayWindows
                 .map {
-                    "\($0.windowDurationMins)m:\(Int($0.remainingPercent.rounded()))%"
+                    let duration = $0.windowDurationMins.map { "\($0)m" } ?? "unknown"
+                    return "\(duration):\(Int($0.remainingPercent.rounded()))%"
                 }
                 .joined(separator: ",")
             print("plan=\(planType) windows=\(windows.isEmpty ? "none" : windows)")
@@ -68,6 +70,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var store: LimitStore?
     private var panelController: DockPanelController?
     private var statusItem: NSStatusItem?
+    private var accountsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let store = LimitStore()
@@ -86,7 +89,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.show()
         if CommandLine.arguments.contains("--expanded-preview") || CommandLine.arguments.contains("--settings-preview") {
             panelController.showExpandedPreview()
+        } else if !Self.isBackgroundLaunch {
+            showAccounts()
         }
+    }
+
+    private static var isBackgroundLaunch: Bool {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let source = event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+        return source == keyAELaunchedAsLogInItem || source == keyAELaunchedAsServiceItem
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // The edge strip counts as a visible window even with its detail panel collapsed.
+        showAccounts()
+        return false
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -125,8 +142,33 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showAccounts() {
-        panelController?.show()
-        store?.requestAccountPopover()
+        guard let store else { return }
+        let window: NSWindow
+        if let existing = accountsWindow {
+            window = existing
+        } else {
+            window = NSWindow(
+                contentRect: .zero,
+                styleMask: [.titled, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "Codex Relay"
+            window.isReleasedWhenClosed = false
+            window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            accountsWindow = window
+        }
+
+        if !window.isVisible {
+            let content = NSHostingView(rootView: AccountPopoverView(store: store) { [weak window] in
+                window?.close()
+            })
+            window.contentView = content
+            window.setContentSize(content.fittingSize)
+            window.center()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
     }
 
     @objc private func refresh() {

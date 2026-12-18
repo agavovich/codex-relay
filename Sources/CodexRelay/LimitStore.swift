@@ -36,14 +36,13 @@ struct ProfileLimitState: Equatable {
 
 struct AccountSwitchRecommendation: Equatable, Identifiable {
     let profileID: UUID
-    let availableAt: Date
+    // Only a fresh usage read can replace an estimate with a ready recommendation.
+    let estimatedReset: Date?
     let usableHeadroom: Double
 
     var id: UUID { profileID }
 
-    func isAvailable(at now: Date) -> Bool {
-        availableAt <= now
-    }
+    var isReady: Bool { estimatedReset == nil }
 }
 
 struct HUDPopoverRequest: Equatable {
@@ -56,19 +55,14 @@ enum AccountSwitchAdvisor {
         from candidates: [AccountSwitchRecommendation],
         now: Date
     ) -> AccountSwitchRecommendation? {
-        candidates.sorted { lhs, rhs in
-            let lhsReady = lhs.isAvailable(at: now)
-            let rhsReady = rhs.isAvailable(at: now)
-            if lhsReady != rhsReady {
-                return lhsReady
+        candidates.filter { candidate in
+            candidate.estimatedReset.map { $0 > now } ?? true
+        }.sorted { lhs, rhs in
+            if lhs.isReady != rhs.isReady {
+                return lhs.isReady
             }
-
-            if lhsReady, lhs.usableHeadroom != rhs.usableHeadroom {
-                return lhs.usableHeadroom > rhs.usableHeadroom
-            }
-
-            if lhs.availableAt != rhs.availableAt {
-                return lhs.availableAt < rhs.availableAt
+            if let left = lhs.estimatedReset, let right = rhs.estimatedReset, left != right {
+                return left < right
             }
 
             if lhs.usableHeadroom != rhs.usableHeadroom {
@@ -212,10 +206,6 @@ final class LimitStore: ObservableObject {
 
     func profile(for profileID: UUID) -> AccountProfile? {
         profileStore.profiles.first(where: { $0.id == profileID })
-    }
-
-    func requestAccountPopover() {
-        requestHUDPopover(.accounts)
     }
 
     func requestHUDPopover(_ destination: HUDPopoverDestination) {
@@ -561,17 +551,12 @@ final class LimitStore: ObservableObject {
                 return nil
             }
 
-            let availableAt: Date
-            if snapshot.isExhausted {
-                guard let resetDate = snapshot.nextAvailableDate(now: now) else { return nil }
-                availableAt = resetDate
-            } else {
-                availableAt = .distantPast
-            }
+            let reset = snapshot.isReady ? nil : snapshot.nextAvailableDate(now: now)
+            guard snapshot.isReady || reset != nil else { return nil }
 
             return AccountSwitchRecommendation(
                 profileID: profile.id,
-                availableAt: availableAt,
+                estimatedReset: reset,
                 usableHeadroom: snapshot.usableHeadroom
             )
         }
@@ -589,7 +574,7 @@ final class LimitStore: ObservableObject {
         let promptKey = RecommendationPromptKey(
             activeProfileID: activeProfileID,
             recommendedProfileID: recommendation.profileID,
-            isReady: recommendation.isAvailable(at: now)
+            isReady: recommendation.isReady
         )
         guard promptKey != recommendationPromptKey else { return }
 
@@ -620,8 +605,9 @@ final class LimitStore: ObservableObject {
 
         let isActiveProfile = profileStore.selectedProfileID == profile.id
         if isActiveProfile, settings.notifyLowLimit {
-            for window in currentSnapshot.displayWindows {
-                let key = "\(profile.id)-\(window.windowDurationMins)"
+            for (index, window) in currentSnapshot.displayWindows.enumerated() {
+                let duration = window.windowDurationMins.map(String.init) ?? "unknown-\(index)"
+                let key = "\(profile.id)-\(duration)"
                 let remaining = window.remainingPercent
                 if remaining > Double(settings.lowLimitThreshold) {
                     notifiedLowLimitKeys.remove(key)
@@ -661,7 +647,7 @@ final class LimitStore: ObservableObject {
 
         if settings.notifyOnReset,
            previousSnapshot?.isExhausted == true,
-           !currentSnapshot.isExhausted {
+           currentSnapshot.isReady {
             notificationService.send(
                 identifier: "reset-\(profile.id)-\(Int(Date().timeIntervalSince1970))",
                 title: L10n.tr("Codex limit restored"),
@@ -681,7 +667,7 @@ final class LimitStore: ObservableObject {
                   !snapshot.displayWindows.isEmpty else {
                 return false
             }
-            return !snapshot.isExhausted
+            return snapshot.isReady
         }
     }
 

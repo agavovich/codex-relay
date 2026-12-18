@@ -195,7 +195,7 @@ struct HUDView: View {
     @ObservedObject var presentationState: HUDPresentationState
     let dragHandler: HUDWindowDragHandler
 
-    @State private var activePopover: HUDPopover?
+    @ViewState private var activePopover: HUDPopover?
     @StateObject private var outsideClickMonitor = HUDOutsideClickMonitor()
 
     init(

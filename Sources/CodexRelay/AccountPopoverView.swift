@@ -25,10 +25,10 @@ struct AccountPopoverView: View {
     @ObservedObject var store: LimitStore
     let onSelect: () -> Void
 
-    @State private var showingSettings = false
-    @State private var editingProfileID: UUID?
-    @State private var editedName = ""
-    @State private var pendingAlert: AccountPopoverAlert?
+    @ViewState private var showingSettings = false
+    @ViewState private var editingProfileID: UUID?
+    @ViewState private var editedName = ""
+    @ViewState private var pendingAlert: AccountPopoverAlert?
 
     init(
         store: LimitStore,
@@ -37,7 +37,7 @@ struct AccountPopoverView: View {
     ) {
         self.store = store
         self.onSelect = onSelect
-        _showingSettings = State(initialValue: startsInSettings)
+        _showingSettings = ViewState(initialValue: startsInSettings)
     }
 
     var body: some View {
@@ -513,13 +513,14 @@ struct AccountPopoverView: View {
     ) -> some View {
         let exhausted = snapshot?.isExhausted == true
         let resetDate = snapshot?.nextAvailableDate(now: store.now)
+        let ready = snapshot?.isReady == true
 
         return HStack(spacing: 4) {
             Circle()
-                .fill(exhausted ? Color.red : Color.mint)
+                .fill(exhausted ? Color.red : (ready ? Color.mint : Color.secondary))
                 .frame(width: 4.5, height: 4.5)
 
-            Text(availabilityText(exhausted: exhausted, resetDate: resetDate))
+            Text(availabilityText(ready: ready, exhausted: exhausted, resetDate: resetDate))
                 .font(.system(size: 8.5, weight: .semibold, design: .rounded))
                 .foregroundStyle(exhausted ? .red : .secondary)
 
@@ -540,8 +541,9 @@ struct AccountPopoverView: View {
         L10n.tr("Free resets: \(count)")
     }
 
-    private func availabilityText(exhausted: Bool, resetDate: Date?) -> String {
-        guard exhausted else { return L10n.tr("READY") }
+    private func availabilityText(ready: Bool, exhausted: Bool, resetDate: Date?) -> String {
+        if ready { return L10n.tr("READY") }
+        guard exhausted else { return L10n.tr("Temporarily unavailable") }
         guard let resetDate else { return L10n.tr("LIMITED") }
         let countdown = RateLimitCountdown.text(until: resetDate, now: store.now)
         return countdown == L10n.tr("now") ? L10n.tr("RESET DUE NOW") : L10n.tr("LIMITED · RESET IN \(countdown.uppercased())")
@@ -576,7 +578,7 @@ struct AccountPopoverView: View {
         _ recommendation: AccountSwitchRecommendation,
         profile: AccountProfile
     ) -> some View {
-        let isReady = recommendation.isAvailable(at: store.now)
+        let isReady = recommendation.isReady
         let tint: Color = isReady ? .mint : .orange
 
         return HStack(spacing: 9) {
@@ -617,8 +619,8 @@ struct AccountPopoverView: View {
         profile: AccountProfile
     ) -> String {
         let name = profileLabel(profile)
-        guard !recommendation.isAvailable(at: store.now) else { return name }
-        let countdown = RateLimitCountdown.text(until: recommendation.availableAt, now: store.now)
+        guard let reset = recommendation.estimatedReset else { return name }
+        let countdown = RateLimitCountdown.text(until: reset, now: store.now)
         return L10n.tr("\(name) · ready in \(countdown)")
     }
 
