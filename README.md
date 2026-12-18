@@ -41,7 +41,7 @@ accounts without losing local projects, sessions, or history.
 
 - macOS 13 Ventura or newer;
 - Apple Silicon Mac (`arm64`);
-- the Codex desktop app or an installed `codex` executable;
+- ChatGPT with Codex, the Codex desktop app, or an installed `codex` executable;
 - Xcode Command Line Tools when building from source.
 
 Native Liquid Glass is used on macOS 26 Tahoe. Older supported macOS versions
@@ -52,8 +52,22 @@ use a standard translucent material.
 Download the latest Apple Silicon build from
 [GitHub Releases](https://github.com/agavovich/codex-relay/releases/latest), unzip
 it, and move **Codex Relay.app** to your Applications folder. The app is not
-notarized yet, so macOS may require you to Control-click it and choose **Open**
-on first launch.
+notarized yet. If macOS displays a warning, review
+[Apple’s guidance on opening apps safely](https://support.apple.com/102445).
+
+Opening Relay from Finder shows the Accounts window. Closing it leaves Relay
+running in the menu bar, with no Dock icon. To reopen the window, double-click
+the app again or choose **Accounts…** from its menu bar icon. The default HUD
+is a thin strip halfway down the right edge of the display. Hover over it for
+controls. The Accounts window also works while the HUD is hidden.
+
+## When a refresh fails
+
+Relay checks up to two profiles at once and retries a temporary network failure
+once. An orange warning and clock in Accounts mark the last successful reading.
+Relay keeps these numbers in memory for up to ten minutes or until the next
+limit reset, whichever comes first. It excludes stale readings from account
+recommendations. Signing out clears the displayed limits immediately.
 
 ## Build from source
 
@@ -67,12 +81,25 @@ open "dist/Codex Relay.app"
 
 The generated app is placed in `dist/`.
 
-To verify the source build:
+To verify the source build offline (including a simulated Codex app-server):
 
 ```bash
 swift build -c release
 .build/release/CodexRelay --self-test
+python3 scripts/check-app-server.py
+python3 scripts/check-localizations.py
 ```
+
+After updating ChatGPT or Codex, run `.build/release/CodexRelay --probe`
+to check the current account through the installed Codex CLI. This requests
+usage data and prints the plan and remaining percentages without opening the HUD.
+Set `CODEX_BINARY_PATH` to the absolute path of the CLI for a custom installation.
+
+Relay uses the [Codex app-server protocol](https://learn.chatgpt.com/docs/app-server).
+It waits for initialization before requesting account data. When Codex reports
+usage restrictions, Relay takes them into account even if a window still shows
+remaining quota. A reset countdown is an estimate. Relay waits for a new usage
+read before recommending an account as ready.
 
 ## Interface language
 
